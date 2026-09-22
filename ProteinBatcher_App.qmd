@@ -34,6 +34,9 @@ shiny::addResourcePath(
 
 options(shiny.maxRequestSize = 100 * 1024^2)
 
+# App version - reported in the reproducibility log and R script downloads
+app_version <- "1.1.0"
+
 # ── Almirall colour palette (shared across all plots) ─────────────────────────
 almirall_cols <- c(
     "#002855", "#008C94", "#00F0BE", "#8700D4",
@@ -236,7 +239,8 @@ accordion(
             tagList(icon("upload"), " Load results (.rds)"),
             accept = ".rds"),
         tags$hr(style="margin:8px 0;border-color:#ffffff30;"),
-        uiOutput("dl_rds_ui")
+        uiOutput("dl_rds_ui"),
+        uiOutput("dl_repro_ui")
     ),
 
     open = 1
@@ -1793,6 +1797,355 @@ observeEvent(input$rds_input, {
 })
 
 
+# ── Reproducibility downloads: analysis log (.txt) + runnable R script (.R) ───
+# Captures every parameter chosen in the sidebar, the package versions and the
+# exact function calls, so any result can be reproduced outside the app.
+
+repro_info <- reactive({
+    req(rv$status == "done", rv$se_imp, rv$se_limma)
+
+    ct  <- rv$contrasts
+    rd  <- as.data.frame(rowData(rv$se_limma))
+    imp <- metadata(rv$se_imp)$imputation_map
+
+    pkg_ver <- function(p)
+        tryCatch(as.character(utils::packageVersion(p)), error = function(e) "n/a")
+
+    ## DEP counts per contrast (same rule as the DE summary table)
+    dep_lines <- vapply(rv$tests, function(t) {
+        padj_c <- paste0("p.adj_",  t)
+        lfc_c  <- paste0("log2FC_", t)
+        if (!(padj_c %in% colnames(rd) && lfc_c %in% colnames(rd)))
+            return(sprintf("    %-28s not available", t))
+        n_up   <- sum(rd[[padj_c]] <= input$alpha & rd[[lfc_c]] >=  input$lfc,
+                      na.rm = TRUE)
+        n_down <- sum(rd[[padj_c]] <= input$alpha & rd[[lfc_c]] <= -input$lfc,
+                      na.rm = TRUE)
+        sprintf("    %-28s tested %5d | up %4d | down %4d",
+                t, sum(!is.na(rd[[padj_c]])), n_up, n_down)
+    }, character(1))
+
+    fname <- function(x) if (!is.null(x)) x$name else "(results loaded from .rds)"
+
+    list(
+        timestamp   = format(Sys.time(), "%Y-%m-%d %H:%M:%S %Z"),
+        app_ver     = app_version,
+        pb_ver      = pkg_ver("ProteinBatcher"),
+        r_ver       = R.version.string,
+        limma_ver   = pkg_ver("limma"),
+        se_ver      = pkg_ver("SummarizedExperiment"),
+        shiny_ver   = pkg_ver("shiny"),
+        experiment  = input$experiment,
+        file_counts = fname(input$counts),
+        file_anno   = fname(input$annotation),
+        file_contr  = fname(input$contrasts_file),
+        anno_format = input$annotation_format,
+        sdrf_map    = if (identical(input$annotation_format, "sdrf")) list(
+                          condition = input$sdrf_map_condition,
+                          batch     = input$sdrf_map_batch,
+                          donor_id  = input$sdrf_map_donor_id) else NULL,
+        n_samples   = ncol(rv$se_imp),
+        n_raw       = nrow(rv$se_raw),
+        n_filt      = nrow(rv$se_filt),
+        n_removed   = if (!is.null(rv$removed)) nrow(rv$removed) else NA_integer_,
+        pct_missing = input$percent_missing,
+        threshold   = input$threshold,
+        ldv_source  = input$ldv_source,
+        n_ldv       = if (!is.null(imp)) sum(imp == "ldv")  else NA_integer_,
+        n_mean      = if (!is.null(imp)) sum(imp == "mean") else NA_integer_,
+        alpha       = input$alpha,
+        lfc         = input$lfc,
+        paired      = isTRUE(input$paired),
+        block_effect = isTRUE(input$block_effect),
+        block_var   = if (isTRUE(input$block_effect) && !is.null(input$block_var))
+                          input$block_var else "donor_id",
+        formula     = if (!is.null(ct) && !is.null(ct$formula))
+                          paste(deparse(ct$formula), collapse = " ") else NA_character_,
+        ref_cond    = if (!is.null(ct)) ct$reference_condition else NA_character_,
+        ref_levels  = if (!is.null(ct)) ct$reference_levels else list(),
+        tests       = rv$tests,
+        tests_int   = rv$tests_interaction,
+        dep_lines   = dep_lines
+    )
+})
+
+repro_log_text <- reactive({
+    info <- repro_info()
+
+    or_empty <- function(x) if (is.null(x) || !nzchar(x)) "" else x
+    ref_lvl_txt <- if (length(info$ref_levels))
+        paste(sprintf("%s = %s", names(info$ref_levels),
+                      vapply(info$ref_levels, as.character, character(1))),
+              collapse = "; ")
+    else "(none)"
+    tests_int_txt <- if (identical(info$tests_int, "NA")) "NA"
+        else paste(info$tests_int, collapse = "; ")
+    sdrf_lines <- if (!is.null(info$sdrf_map)) {
+        extra <- paste0(
+            if (nzchar(or_empty(info$sdrf_map$batch)))
+                sprintf("; batch = %s", info$sdrf_map$batch) else "",
+            if (nzchar(or_empty(info$sdrf_map$donor_id)))
+                sprintf("; donor_id = %s", info$sdrf_map$donor_id) else "")
+        sprintf("SDRF mapping:        condition = %s%s",
+                or_empty(info$sdrf_map$condition), extra)
+    } else character(0)
+    n_imp_total <- if (!is.na(info$n_ldv) && !is.na(info$n_mean))
+        info$n_ldv + info$n_mean else NA_integer_
+
+    c(
+        "================================================================================",
+        "ProteinBatcher App - Analysis log (reproducibility record)",
+        "================================================================================",
+        sprintf("Generated:           %s", info$timestamp),
+        sprintf("App version:         %s", info$app_ver),
+        sprintf("ProteinBatcher:      %s", info$pb_ver),
+        sprintf("R:                   %s", info$r_ver),
+        sprintf("Key packages:        limma %s | SummarizedExperiment %s | shiny %s",
+                info$limma_ver, info$se_ver, info$shiny_ver),
+        "",
+        "INPUT DATA",
+        "--------------------------------------------------------------------------------",
+        sprintf("Experiment name:     %s", info$experiment),
+        sprintf("Protein matrix:      %s", info$file_counts),
+        sprintf("Annotation file:     %s", info$file_anno),
+        sprintf("Annotation format:   %s", info$anno_format),
+        sdrf_lines,
+        sprintf("Contrasts file:      %s", info$file_contr),
+        sprintf("Samples:             %d", info$n_samples),
+        sprintf("Proteins imported:   %d", info$n_raw),
+        "",
+        "PARAMETERS",
+        "--------------------------------------------------------------------------------",
+        sprintf("Filtering:           min. detection rate per condition = %s%%",
+                info$pct_missing),
+        sprintf("                     -> %d proteins kept (%s removed)",
+                info$n_filt,
+                if (is.na(info$n_removed)) "?" else as.character(info$n_removed)),
+        sprintf("Imputation:          mean-imputation threshold per condition = %s%%",
+                info$threshold),
+        sprintf("                     LDV source = %s", info$ldv_source),
+        "                     random seed = 123 (fixed)",
+        sprintf("                     -> %s values imputed (%s LDV, %s mean)",
+                if (is.na(n_imp_total)) "?" else as.character(n_imp_total),
+                if (is.na(info$n_ldv))  "?" else as.character(info$n_ldv),
+                if (is.na(info$n_mean)) "?" else as.character(info$n_mean)),
+        "",
+        "DESIGN AND CONTRASTS",
+        "--------------------------------------------------------------------------------",
+        sprintf("Design formula:      %s", info$formula),
+        sprintf("Reference condition: %s", info$ref_cond),
+        sprintf("Reference levels:    %s", ref_lvl_txt),
+        sprintf("Tests:               %s", paste(info$tests, collapse = "; ")),
+        sprintf("Interaction tests:   %s", tests_int_txt),
+        sprintf("Paired design:       %s", info$paired),
+        sprintf("Block effect:        %s%s",
+                info$block_effect,
+                if (isTRUE(info$block_effect))
+                    sprintf(" (limma::duplicateCorrelation, block variable = %s)",
+                            info$block_var)
+                else ""),
+        "",
+        "SIGNIFICANCE THRESHOLDS",
+        "--------------------------------------------------------------------------------",
+        sprintf("Adjusted p-value (BH) <= %s", info$alpha),
+        sprintf("Absolute log2FC       >= %s", info$lfc),
+        "",
+        "RESULTS SUMMARY (per contrast)",
+        "--------------------------------------------------------------------------------",
+        info$dep_lines,
+        "",
+        "REPRODUCIBILITY",
+        "--------------------------------------------------------------------------------",
+        "- Re-run the app with the parameters above to obtain identical results",
+        "  (LDV imputation uses a fixed random seed).",
+        "- The example dataset ships with the ProteinBatcher package",
+        "  (system.file('extdata', package = 'ProteinBatcher')) and is documented",
+        "  in the Bioconductor vignette.",
+        "- Use 'Download reproducible R script (.R)' in the sidebar to re-run this",
+        "  exact pipeline from the command line.",
+        "",
+        "SESSION INFO",
+        "--------------------------------------------------------------------------------",
+        capture.output(utils::sessionInfo())
+    )
+})
+
+repro_script_text <- reactive({
+    info <- repro_info()
+
+    q <- function(x) sprintf('"%s"', x)
+    vec <- function(x) if (length(x) > 1)
+        sprintf("c(%s)", paste(q(x), collapse = ", ")) else q(x)
+    tests_txt     <- vec(info$tests)
+    tests_int_txt <- if (identical(info$tests_int, "NA")) '"NA"' else vec(info$tests_int)
+    ref_lvl_txt <- if (length(info$ref_levels))
+        sprintf("list(%s)",
+                paste(sprintf("%s = %s", names(info$ref_levels),
+                              q(vapply(info$ref_levels, as.character, character(1)))),
+                      collapse = ", "))
+    else "list()"
+
+    make_se_lines <- if (identical(info$anno_format, "sdrf")) {
+        map_lines <- sprintf('        condition = "%s"', info$sdrf_map$condition)
+        if (!is.null(info$sdrf_map$batch) && nzchar(info$sdrf_map$batch))
+            map_lines <- c(map_lines,
+                sprintf('        batch     = "%s"', info$sdrf_map$batch))
+        if (!is.null(info$sdrf_map$donor_id) && nzchar(info$sdrf_map$donor_id))
+            map_lines <- c(map_lines,
+                sprintf('        donor_id  = "%s"', info$sdrf_map$donor_id))
+        c('    annotation_format = "sdrf",',
+          "    sdrf_map = list(",
+          paste(map_lines, collapse = ",\n"),
+          "    ))")
+    } else
+        '    annotation_format = "standard")'
+
+    c(
+        "#!/usr/bin/env Rscript",
+        "## =============================================================================",
+        "## ProteinBatcher - reproducible analysis script",
+        sprintf("## Generated by the ProteinBatcher App v%s on %s",
+                info$app_ver, info$timestamp),
+        sprintf("## ProteinBatcher %s | %s", info$pb_ver, info$r_ver),
+        "##",
+        "## How to run:",
+        "##   1. Place the input files next to this script (or edit the paths below).",
+        sprintf("##   2. Rscript reproduce_%s_%s.R", info$experiment, Sys.Date()),
+        "##",
+        "## The example dataset used in the manuscript ships with the package:",
+        "##   system.file('extdata', package = 'ProteinBatcher')",
+        "## =============================================================================",
+        "",
+        "suppressPackageStartupMessages({",
+        "    library(ProteinBatcher)",
+        "    library(SummarizedExperiment)",
+        "})",
+        "",
+        "## -- Input files ---------------------------------------------------------------",
+        sprintf("quant_file <- %s", q(info$file_counts)),
+        sprintf("anno_file  <- %s", q(info$file_anno)),
+        sprintf("## (design and contrasts below were parsed from: %s)", info$file_contr),
+        "",
+        "## -- Parameters (exactly as chosen in the app) ---------------------------------",
+        sprintf("percent_missing <- %s    # min. detection rate per condition (%%)",
+                info$pct_missing),
+        sprintf("threshold       <- %.2f  # mean-imputation threshold per condition (fraction)",
+                info$threshold / 100),
+        sprintf("ldv_source      <- %s", q(info$ldv_source)),
+        sprintf("alpha           <- %s    # BH adjusted p-value threshold", info$alpha),
+        sprintf("lfc             <- %s    # absolute log2 fold-change threshold", info$lfc),
+        sprintf("paired          <- %s", toupper(as.character(info$paired))),
+        sprintf("block_effect    <- %s", toupper(as.character(info$block_effect))),
+        sprintf("block_var       <- %s", q(info$block_var)),
+        "seed            <- 123   # fixed seed used by the app (LDV draws from rnorm)",
+        "",
+        "## -- Design and contrasts ------------------------------------------------------",
+        sprintf("design_formula      <- %s", info$formula),
+        sprintf("reference_condition <- %s", q(info$ref_cond)),
+        sprintf("reference_levels    <- %s", ref_lvl_txt),
+        sprintf("tests               <- %s", tests_txt),
+        sprintf("tests_interaction   <- %s", tests_int_txt),
+        "",
+        "## -- Pipeline (identical to the app) --------------------------------------------",
+        "## Note: make_se_from_files() and .pp_organize_effects() are internal package",
+        "## helpers; the app calls them exactly this way.",
+        "se_raw <- ProteinBatcher:::make_se_from_files(",
+        "    quant_table_path = quant_file,",
+        "    exp_anno_path    = anno_file,",
+        '    type = "DIA", level = "protein",',
+        make_se_lines,
+        "",
+        "## Apply user-specified reference levels (same as the app)",
+        "if (length(reference_levels)) {",
+        "    cd_raw <- SummarizedExperiment::colData(se_raw)",
+        "    for (var in names(reference_levels)) {",
+        '        if (identical(var, "condition")) next',
+        "        if (!var %in% colnames(cd_raw)) next",
+        "        ref_val  <- reference_levels[[var]]",
+        "        cur_vals <- as.character(cd_raw[[var]])",
+        "        if (!ref_val %in% cur_vals)",
+        "            stop(sprintf(\"reference_%s = '%s' not found in colData column '%s'.\",",
+        "                         var, ref_val, var))",
+        "        cd_raw[[var]] <- factor(cur_vals,",
+        "                                levels = c(ref_val, setdiff(unique(cur_vals), ref_val)))",
+        "    }",
+        "    SummarizedExperiment::colData(se_raw) <- cd_raw",
+        "}",
+        "",
+        "filt <- filter_se_missing(se_raw, percentage = percent_missing)",
+        "",
+        "set.seed(seed)",
+        "se_imp <- impute_se(filt$se_filt, threshold = threshold, ldv_source = ldv_source)",
+        "",
+        "se_limma <- test_limma_customized(",
+        "    se               = se_imp,",
+        "    test             = tests,",
+        "    test_interaction = tests_interaction,",
+        "    design_formula   = design_formula,",
+        "    ref_condition    = reference_condition,",
+        "    paired           = paired,",
+        "    block_effect     = block_effect,",
+        "    block_var        = block_var)",
+        "",
+        "effects <- ProteinBatcher:::.pp_organize_effects(",
+        "    se_limma          = se_limma,",
+        "    tests             = tests,",
+        "    tests_interaction = tests_interaction,",
+        "    alpha             = alpha)",
+        "",
+        "saveRDS(list(se_raw = se_raw, se_filt = filt$se_filt, removed = filt$removed,",
+        "             se_imp = se_imp, se_limma = se_limma, effects = effects,",
+        "             tests = tests, tests_interaction = tests_interaction),",
+        sprintf("        %s)", q(paste0(info$experiment, "_results_", Sys.Date(), ".rds"))),
+        "",
+        "## -- Significant proteins per contrast (same rule as the app) -------------------",
+        "rd <- as.data.frame(rowData(se_limma))",
+        "for (t in tests) {",
+        '    padj_c <- paste0("p.adj_", t)',
+        '    lfc_c  <- paste0("log2FC_", t)',
+        "    n_up   <- sum(rd[[padj_c]] <= alpha & rd[[lfc_c]] >=  lfc, na.rm = TRUE)",
+        "    n_down <- sum(rd[[padj_c]] <= alpha & rd[[lfc_c]] <= -lfc, na.rm = TRUE)",
+        '    cat(sprintf("%-28s tested %5d | up %4d | down %4d\\n",',
+        "                t, sum(!is.na(rd[[padj_c]])), n_up, n_down))",
+        "}",
+        "",
+        "sessionInfo()"
+    )
+})
+
+output$dl_repro_ui <- renderUI({
+    if (rv$status != "done") return(NULL)
+    tagList(
+        tags$hr(style = "margin:8px 0;border-color:#ffffff30;"),
+        tags$div(style = "font-size:.78em;color:#6c757d;margin-bottom:6px;",
+            icon("circle-info"),
+            " Reproducibility: full parameter log and a runnable R script",
+            " capturing this exact analysis."),
+        downloadButton("dl_log",
+            label = tagList(icon("file-lines"), " Analysis log (.txt)"),
+            class = "btn btn-sm btn-outline-light w-100",
+            style = "font-size:.82em;margin-bottom:6px;"),
+        downloadButton("dl_script",
+            label = tagList(icon("file-code"), " Reproducible R script (.R)"),
+            class = "btn btn-sm btn-outline-light w-100",
+            style = "font-size:.82em;")
+    )
+})
+
+output$dl_log <- downloadHandler(
+    filename    = function()
+        paste0(input$experiment, "_analysis_log_", Sys.Date(), ".txt"),
+    content     = function(f) writeLines(repro_log_text(), f),
+    contentType = "text/plain"
+)
+
+output$dl_script <- downloadHandler(
+    filename    = function()
+        paste0("reproduce_", input$experiment, "_", Sys.Date(), ".R"),
+    content     = function(f) writeLines(repro_script_text(), f),
+    contentType = "text/plain"
+)
+
 # ════════════════════════════════════════════════════════════════════════════════
 # DIFFERENTIAL EXPRESSION — server logic
 # ════════════════════════════════════════════════════════════════════════════════
@@ -2946,7 +3299,8 @@ tags$div(
         tags$li(tags$a(href="#technical-replicates", "Technical replicates")),
         tags$li(tags$a(href="#within-patient",       "Within-patient correlations")),
         tags$li(tags$a(href="#imputation",           "Imputation strategy")),
-        tags$li(tags$a(href="#limma",                "Differential testing"))
+        tags$li(tags$a(href="#limma",                "Differential testing")),
+        tags$li(tags$a(href="#reproducibility",   "Reproducibility"))
     )
 )
 ```
@@ -3031,5 +3385,16 @@ The three output types reflect different contrasts:
 | **Common effect** | Condition effect constrained to be the same across factor levels | Most biologically robust; consistent across strata |
 | **Interaction effect** | Difference in condition effect between factor levels ($\beta_{interaction}$) | Proteins regulated differently in different batches/sexes/timepoints |
 
-:::
+---
 
+#### Reproducibility {#reproducibility}
+
+Every analysis run in the ProteinBatcher App is fully reproducible:
+
+- **Fixed random seed** — LDV imputation draws are generated with a fixed seed (`set.seed(123)`), so repeated runs on the same data and parameters give identical results.
+- **Bundled example dataset** — the HaCaT dataset analysed in the accompanying manuscript ships with the ProteinBatcher package (`system.file("extdata", package = "ProteinBatcher")`) and is one click away in the sidebar (*Example* links), so the published results can be regenerated without writing any code. The same data and workflow are documented in the Bioconductor vignette.
+- **Analysis log (.txt)** — downloadable from *Load / Save results* after a run. Records the app and package versions, R version, timestamp, input file names, every parameter chosen (detection-rate filter, imputation threshold and LDV source, design formula, reference levels, contrasts, blocking, significance thresholds) and the resulting per-contrast statistics, plus the full `sessionInfo()`.
+- **Reproducible R script (.R)** — a self-contained script generated with the parameters of the current run that re-executes the exact same pipeline from the command line (`Rscript`), exposing all parameters that otherwise remain under the hood.
+
+
+:::
