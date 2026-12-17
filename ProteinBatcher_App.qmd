@@ -14,9 +14,8 @@ runtime: shiny
 ```{r setup}
 #| context: server-start
 
-if (!require("ProteinBatcher")) {
-    remotes::install_github("DataScienceRD-Almirall/ProteinBatcher")
-}
+source("package-pin.R", local = TRUE)
+pb_assert_package_pin()
 library(ProteinBatcher)
 library(SummarizedExperiment)
 library(S4Vectors)
@@ -27,6 +26,11 @@ library(DT)
 library(ggplot2)
 library(dplyr)
 
+## Local patch (pr-2026-009179): pure, testable app core (settings freeze,
+## revised measured-intensity estimand, log/script generation, point types).
+## The app and the testthat suite share this exact code path.
+source("app-functions.R", local = TRUE)
+
 shiny::addResourcePath(
     "proteinbatcher-extdata",
     system.file("extdata", package = "ProteinBatcher")
@@ -35,7 +39,9 @@ shiny::addResourcePath(
 options(shiny.maxRequestSize = 100 * 1024^2)
 
 # App version - reported in the reproducibility log and R script downloads
-app_version <- "1.1.0"
+# Local candidate version: additive local patch on the 0e45b69 app snapshot;
+# NOT a published version (nothing pushed, released, or deployed)
+app_version <- "1.1.0+local.pr-2026-009179"
 
 # ── Almirall colour palette (shared across all plots) ─────────────────────────
 almirall_cols <- c(
@@ -262,6 +268,12 @@ rv <- reactiveValues(
     effects           = NULL,
     tests             = NULL,
     tests_interaction = NULL,
+    # local patch (pr-2026-009179): frozen run record
+    res               = NULL,   # full pb_app_run() result incl. $settings snapshot
+    settings          = NULL,   # settings snapshot frozen at run completion
+    revised           = NULL,   # revised measured-intensity estimand
+    revised_summary   = NULL,
+    dep_counts        = NULL,   # legacy per-contrast counts, frozen at run time
     status            = "idle",
     error_msg         = NULL
 )
@@ -403,6 +415,11 @@ output$run_status_ui <- renderUI({
 })
 
 # ── Run pipeline ───────────────────────────────────────────────────────────────
+# Local patch (pr-2026-009179): the sidebar settings are FROZEN into a snapshot
+# the moment the run starts, and every result, count, log and exported R script
+# is derived only from that snapshot (pb_app_run / pb_app_log_text /
+# pb_app_script_text). Changing controls after the run completes can never
+# alter saved results, the log, or the exported script.
 observeEvent(input$run_analysis, {
     if (is.null(input$annotation)) {
         rv$status <- "error"
@@ -429,90 +446,58 @@ observeEvent(input$run_analysis, {
 
     rv$status <- "running"; rv$error_msg <- NULL
 
-    tryCatch({
-        ct        <- rv$contrasts
-        tests_int <- if (input$test_interaction && !identical(ct$tests_interaction, "NA"))
-            ct$tests_interaction else "NA"
+    ## FREEZE all settings now (including alpha/lfc thresholds)
+    frozen <- pb_app_settings(
+        experiment       = input$experiment,
+        annotation_format = input$annotation_format,
+        sdrf_map         = if (input$annotation_format == "sdrf") {
+            sdrf_map <- list(condition = input$sdrf_map_condition)
+            if (nzchar(input$sdrf_map_batch))
+                sdrf_map$batch <- input$sdrf_map_batch
+            if (nzchar(input$sdrf_map_donor_id))
+                sdrf_map$donor_id <- input$sdrf_map_donor_id
+            sdrf_map
+        } else NULL,
+        file_counts      = input$counts$name,
+        file_anno        = input$annotation$name,
+        file_contr       = input$contrasts_file$name,
+        percent_missing  = input$percent_missing,
+        threshold        = input$threshold,
+        ldv_source       = input$ldv_source,
+        alpha            = input$alpha,
+        lfc              = input$lfc,
+        paired           = input$paired,
+        block_effect     = input$block_effect,
+        block_var        = input$block_var,
+        test_interaction = input$test_interaction,
+        contrasts        = rv$contrasts,
+        tests_int        = if (input$test_interaction &&
+                               !identical(rv$contrasts$tests_interaction, "NA"))
+                               rv$contrasts$tests_interaction else "NA",
+        app_version      = app_version)
 
+    tryCatch({
         withProgress(message = "ProteinBatcher pipeline", value = 0, {
             incProgress(0.10, detail = "Importing data\u2026")
-            se_raw <- ProteinBatcher:::make_se_from_files(
-                quant_table_path = input$counts$datapath,
-                exp_anno_path    = input$annotation$datapath,
-                type = "DIA", level = "protein",
-                annotation_format = input$annotation_format,
-                sdrf_map = if (input$annotation_format == "sdrf") {
-                    sdrf_map <- list(condition = input$sdrf_map_condition)
-                    if (nzchar(input$sdrf_map_batch))
-                        sdrf_map$batch <- input$sdrf_map_batch
-                    if (nzchar(input$sdrf_map_donor_id))
-                        sdrf_map$donor_id <- input$sdrf_map_donor_id
-                    sdrf_map
-                } else NULL)
+            res <- pb_app_run(frozen,
+                              counts_path = input$counts$datapath,
+                              anno_path   = input$annotation$datapath)
 
-            ## Apply user-specified reference levels from the contrasts file.
-            ## test_limma_customized() handles `condition` via `ref_condition`,
-            ## so we only relevel the *other* variables here. After this step,
-            ## levels(colData(se_raw)$<var>)[1] is the chosen reference for
-            ## every variable, which model.matrix() picks up automatically.
-            if (length(ct$reference_levels)) {
-                cd_raw <- SummarizedExperiment::colData(se_raw)
-                for (var in names(ct$reference_levels)) {
-                    if (identical(var, "condition")) next
-                    if (!var %in% colnames(cd_raw)) next
-                    ref_val  <- ct$reference_levels[[var]]
-                    cur_vals <- as.character(cd_raw[[var]])
-                    if (!ref_val %in% cur_vals) {
-                        stop(sprintf(
-                            "reference_%s = '%s' not found in colData column '%s'. Available levels: %s",
-                            var, ref_val, var,
-                            paste(unique(cur_vals), collapse = ", ")))
-                    }
-                    other_lvls <- setdiff(unique(cur_vals), ref_val)
-                    cd_raw[[var]] <- factor(cur_vals,
-                                            levels = c(ref_val, other_lvls))
-                }
-                SummarizedExperiment::colData(se_raw) <- cd_raw
-            }
-
-            incProgress(0.15, detail = "Filtering by missingness\u2026")
-            filt <- filter_se_missing(se_raw, percentage = input$percent_missing)
-
-            incProgress(0.20, detail = "Imputing missing values\u2026")
-            set.seed(123)  # fixed seed: LDV imputation draws from rnorm
-            se_imp <- impute_se(filt$se_filt,
-                                threshold  = input$threshold / 100,
-                                ldv_source = input$ldv_source)
-
-            incProgress(0.30, detail = "Fitting limma models\u2026")
-            se_limma <- test_limma_customized(
-                se               = se_imp,
-                test             = ct$tests,
-                test_interaction = tests_int,
-                design_formula   = ct$formula,
-                ref_condition    = ct$reference_condition,
-                paired           = input$paired,
-                block_effect     = input$block_effect,
-                block_var        = if (isTRUE(input$block_effect) &&
-                                       !is.null(input$block_var))
-                                       input$block_var else "donor_id")
-
-            incProgress(0.20, detail = "Organising effects\u2026")
-            effects <- ProteinBatcher:::.pp_organize_effects(
-                se_limma          = se_limma,
-                tests             = ct$tests,
-                tests_interaction = tests_int,
-                alpha             = input$alpha)
-
-            rv$se_raw            <- se_raw
-            rv$se_filt           <- filt$se_filt
-            rv$removed           <- filt$removed
-            rv$se_imp            <- se_imp
-            rv$se_limma          <- se_limma
-            rv$effects           <- effects
-            rv$tests             <- ct$tests
-            rv$tests_interaction <- tests_int
-            rv$status            <- "done"
+            incProgress(0.55, detail = "Organising effects\u2026")
+            rv$res                 <- res
+            rv$settings            <- res$settings
+            rv$se_raw              <- res$se_raw
+            rv$se_filt             <- res$se_filt
+            rv$removed             <- res$removed
+            rv$se_imp              <- res$se_imp
+            rv$se_limma            <- res$se_limma
+            rv$effects             <- res$effects
+            rv$tests               <- res$tests
+            rv$tests_interaction   <- res$tests_interaction
+            rv$dep_counts          <- res$dep_counts
+            rv$revised             <- res$revised
+            rv$revised_summary     <- res$revised_summary
+            rv$status              <- "done"
             incProgress(0.05, detail = "Done!")
         })
     }, error = function(e) {
@@ -1142,49 +1127,14 @@ output$di_missing_plot <- renderPlotly({
 })
 
 # ── DE summary table (lives in Volcanoes tab — was di_summary_table) ──────────
+# Local patch (pr-2026-009179): counts are FROZEN at run completion
+# (rv$dep_counts, computed from the settings snapshot). Changing the sidebar
+# alpha/lfc sliders after the run no longer changes this table.
 output$de_summary_table <- DT::renderDT({
-    req(rv$status == "done", rv$se_limma)
+    req(rv$status == "done", rv$dep_counts)
 
-    rd    <- as.data.frame(rowData(rv$se_limma))
-    alpha <- input$alpha
-    lfc   <- input$lfc
-
-    rows <- lapply(rv$tests, function(ct) {
-        padj_c <- paste0("p.adj_",  ct)
-        lfc_c  <- paste0("log2FC_", ct)
-        if (!(padj_c %in% colnames(rd) && lfc_c %in% colnames(rd)))
-            return(NULL)
-
-        n_tested <- sum(!is.na(rd[[padj_c]]))
-        n_up     <- sum(rd[[padj_c]] <= alpha & rd[[lfc_c]] >=  lfc, na.rm = TRUE)
-        n_down   <- sum(rd[[padj_c]] <= alpha & rd[[lfc_c]] <= -lfc, na.rm = TRUE)
-        n_ns     <- n_tested - n_up - n_down
-
-        imp_map  <- metadata(rv$se_imp)$imputation_map
-        cd       <- as.data.frame(colData(rv$se_imp))
-        parts    <- strsplit(ct, "_vs_")[[1]]
-        g1 <- parts[1]; g2 <- parts[2]
-        imp_g1 <- if (g1 %in% cd$condition)
-            apply(imp_map[, cd$condition == g1, drop = FALSE], 1,
-                  function(x) any(x != "none")) else rep(FALSE, nrow(imp_map))
-        imp_g2 <- if (g2 %in% cd$condition)
-            apply(imp_map[, cd$condition == g2, drop = FALSE], 1,
-                  function(x) any(x != "none")) else rep(FALSE, nrow(imp_map))
-        n_imp_any <- sum(imp_g1 | imp_g2, na.rm = TRUE)
-
-        data.frame(
-            Contrast = ct,
-            Tested   = n_tested,
-            Up       = n_up,
-            Down     = n_down,
-            NS       = n_ns,
-            Imputed  = n_imp_any,
-            stringsAsFactors = FALSE
-        )
-    })
-
-    tbl         <- do.call(rbind, rows[!sapply(rows, is.null)])
-    colnames(tbl) <- c("Contrast", "Tested", "\u2191 Up", "\u2193 Down", "NS", "\u22651 imputed")
+    tbl <- rv$dep_counts[, c("Contrast", "Tested", "Up", "Down", "Imputed")]
+    colnames(tbl) <- c("Contrast", "Tested", "\u2191 Up", "\u2193 Down", "\u22651 imputed")
 
     DT::datatable(tbl,
         rownames = FALSE,
@@ -1269,10 +1219,15 @@ output$imp_protein_plot <- renderPlotly({
     prot_name  <- if ("Protein.Names" %in% colnames(rd) && !is.na(rd[gene_id, "Protein.Names"]))
         rd[gene_id, "Protein.Names"] else ""
 
+    ## Three distinguishable point types (local patch, pr-2026-009179):
+    ##   Measured     = observed value (filled circle)
+    ##   Mean-filled  = within-condition mean fill (filled triangle)
+    ##   LDV          = left-censored distribution value draw (filled diamond, R shape 18)
+    pt <- pb_app_point_type(imp_map[gene_id, colnames(mat)])
     plot_df <- data.frame(
         sample_name = colnames(mat),
         intensity   = as.numeric(mat[gene_id, ]),
-        imputed     = as.logical(imp_map[gene_id, ] != "none"),
+        point_type  = factor(pt, levels = c("Measured", "Mean-filled", "LDV")),
         stringsAsFactors = FALSE
     )
     for (col in c("condition", "batch", "donor_id", "replicate"))
@@ -1280,7 +1235,10 @@ output$imp_protein_plot <- renderPlotly({
 
     ref_cond  <- rv$contrasts$reference_condition
     cond_lev  <- c(ref_cond, setdiff(unique(plot_df$condition), ref_cond))
-    plot_df$condition <- factor(plot_df$condition, levels = cond_lev)
+    ## Display-only relabelling: code keeps "NoTreated", on-screen shows
+    ## "unstimulated" (see Methods tab)
+    plot_df$condition_disp <- factor(pb_app_disp_cond(plot_df$condition),
+                                     levels = pb_app_disp_cond(cond_lev))
 
     col_var   <- if (!is.null(input$imp_dot_color) &&
                      input$imp_dot_color %in% colnames(plot_df))
@@ -1295,41 +1253,84 @@ output$imp_protein_plot <- renderPlotly({
             apply(plot_df[, hover_cols, drop = FALSE], 1, function(r)
                 paste0("<br>", paste(hover_cols, r, sep = ": ", collapse = "<br>")))
         else "",
+        "<br>Point type: <b>", as.character(plot_df$point_type), "</b>",
         "<br>Log\u2082 intensity: <b>", round(plot_df$intensity, 3), "</b>",
-        ifelse(plot_df$imputed,
+        ifelse(plot_df$point_type != "Measured",
                "<br><span style='color:#fd7e14;'>\u26a0 imputed value</span>", "")
     )
 
-    cond_means <- aggregate(intensity ~ condition, data = plot_df,
-                            FUN = mean, na.rm = TRUE)
-    cond_means$condition <- factor(cond_means$condition,
-                                   levels = levels(plot_df$condition))
-    cond_means$bar_hover <- paste0(
-        "<b>Mean (", cond_means$condition, ")</b>: ",
-        round(cond_means$intensity, 3))
+    ## Bars are defined explicitly (local patch, pr-2026-009179; comment fixed in
+    ## the display review — the original comment had the two bar types swapped):
+    ##   solid dark dash   = mean of COMPLETED values (measured + imputed fills)
+    ##   light dashed dash = mean of MEASURED values only
+    mk_means <- function(d, bar_type) {
+        agg <- aggregate(intensity ~ condition, data = d, FUN = mean, na.rm = TRUE)
+        data.frame(
+            condition_disp = factor(pb_app_disp_cond(agg$condition),
+                                    levels = levels(plot_df$condition_disp)),
+            intensity = agg$intensity,
+            bar_type  = bar_type,
+            stringsAsFactors = FALSE)
+    }
+    means_df <- rbind(
+        mk_means(plot_df, "Mean of completed values (measured + imputed)"),
+        mk_means(plot_df[plot_df$point_type == "Measured", ],
+                 "Mean of measured values only"))
+    means_df$bar_hover <- paste0("<b>", means_df$bar_type, "</b><br>",
+                                 "condition: ", as.character(means_df$condition_disp),
+                                 "<br>mean: ", round(means_df$intensity, 3))
 
     gg <- ggplot2::ggplot(plot_df,
-            ggplot2::aes(x = condition, y = intensity,
+            ggplot2::aes(x = condition_disp, y = intensity,
                          color = .data[[col_var]], text = hover)) +
         ggplot2::geom_errorbar(
-            data = cond_means,
-            ggplot2::aes(x = condition, ymin = intensity, ymax = intensity,
+            data = means_df[means_df$bar_type == "Mean of completed values (measured + imputed)", ],
+            ggplot2::aes(x = condition_disp, ymin = intensity, ymax = intensity,
                          text = bar_hover),
             width = 0.44, linewidth = 2.4,
             color = "#002855", alpha = 0.85,
             inherit.aes = FALSE) +
+        ## Dashed "mean of measured values only" bar is drawn as a horizontal
+        ## segment (same 0.44 width) because ggplotly drops geom_errorbar
+        ## linetypes: with an errorbar the dash would silently render solid
+        ## in the browser. geom_segment keeps the dash on screen and in hover.
+        ggplot2::geom_segment(
+            data = means_df[means_df$bar_type == "Mean of measured values only", ],
+            ggplot2::aes(x = as.numeric(condition_disp) - 0.22,
+                         xend = as.numeric(condition_disp) + 0.22,
+                         y = intensity, yend = intensity,
+                         text = bar_hover),
+            linewidth = 2.4, linetype = "22",
+            color = "#002855", alpha = 0.55,
+            inherit.aes = FALSE) +
         ggplot2::geom_jitter(
-            data = plot_df[!plot_df$imputed, ],
-            width = 0.12, size = 3.2, alpha = 0.85, shape = 16) +
+            data = plot_df[plot_df$point_type == "Measured", ],
+            ggplot2::aes(shape = point_type),
+            width = 0.12, size = 3.2, alpha = 0.85, stroke = 0) +
         ggplot2::geom_jitter(
-            data = plot_df[plot_df$imputed, ],
-            width = 0.12, size = 3.5, alpha = 0.55, shape = 1, stroke = 1.5) +
+            data = plot_df[plot_df$point_type == "Mean-filled", ],
+            ggplot2::aes(shape = point_type),
+            width = 0.12, size = 3.4, alpha = 0.75) +
+        ggplot2::geom_jitter(
+            data = plot_df[plot_df$point_type == "LDV", ],
+            ggplot2::aes(shape = point_type),
+            width = 0.12, size = 3.4, alpha = 0.55, stroke = 1.5) +
+        ggplot2::scale_shape_manual(
+            name   = "Point type",
+            values = c("Measured" = 16, "Mean-filled" = 17, "LDV" = 18),
+            drop   = FALSE) +
         ggplot2::scale_color_manual(values = color_map, guide = "none") +
         ggplot2::labs(
             title    = gene_label,
-            subtitle = if (nchar(prot_name) > 0) prot_name else NULL,
+            subtitle = paste0(
+                if (nchar(prot_name) > 0) prot_name else NULL,
+                if (nchar(prot_name) > 0) " — " else NULL,
+                "solid dash: mean of completed values (measured + imputed); ",
+                "dashed dash: mean of measured values only"),
             x        = NULL,
             y        = "Protein Abundance Estimate (Log\u2082 (MaxLFQ))") +
+        ggplot2::guides(shape = ggplot2::guide_legend(override.aes =
+            ggplot2::aes(alpha = 1))) +
         theme_almirall() +
         ggplot2::theme(
             axis.text.x   = ggplot2::element_text(angle = 30, hjust = 1, size = 10),
@@ -1711,7 +1712,14 @@ output$dl_rds <- downloadHandler(
             effects           = rv$effects,
             tests             = rv$tests,
             tests_interaction = rv$tests_interaction,
-            contrasts         = rv$contrasts
+            contrasts         = rv$contrasts,
+            # local patch: frozen settings + counts + revised estimand travel
+            # with the saved object, so exports from a restored session are
+            # identical to exports from the original run
+            settings          = rv$settings,
+            dep_counts        = rv$dep_counts,
+            revised           = rv$revised,
+            revised_summary   = rv$revised_summary
         ), f)
     }
 )
@@ -1733,6 +1741,12 @@ observeEvent(input$rds_input, {
         rv$tests             <- res$tests
         rv$tests_interaction <- if (!is.null(res$tests_interaction)) res$tests_interaction else "NA"
         rv$contrasts         <- res$contrasts
+        # local patch: restore the frozen record when present
+        rv$settings          <- res$settings
+        rv$dep_counts        <- res$dep_counts
+        rv$revised           <- res$revised
+        rv$revised_summary   <- res$revised_summary
+        rv$res               <- if (!is.null(res$settings)) res else NULL
         rv$status            <- "done"
         rv$error_msg         <- NULL
     }, error = function(e) {
@@ -1765,7 +1779,14 @@ output$dl_rds <- downloadHandler(
             effects           = rv$effects,
             tests             = rv$tests,
             tests_interaction = rv$tests_interaction,
-            contrasts         = rv$contrasts
+            contrasts         = rv$contrasts,
+            # local patch: frozen settings + counts + revised estimand travel
+            # with the saved object, so exports from a restored session are
+            # identical to exports from the original run
+            settings          = rv$settings,
+            dep_counts        = rv$dep_counts,
+            revised           = rv$revised,
+            revised_summary   = rv$revised_summary
         ), f)
     }
 )
@@ -1788,6 +1809,12 @@ observeEvent(input$rds_input, {
         rv$tests             <- res$tests
         rv$tests_interaction <- if (!is.null(res$tests_interaction)) res$tests_interaction else "NA"
         rv$contrasts         <- res$contrasts
+        # local patch: restore the frozen record when present
+        rv$settings          <- res$settings
+        rv$dep_counts        <- res$dep_counts
+        rv$revised           <- res$revised
+        rv$revised_summary   <- res$revised_summary
+        rv$res               <- if (!is.null(res$settings)) res else NULL
         rv$status            <- "done"
         rv$error_msg         <- NULL
     }, error = function(e) {
@@ -1801,316 +1828,20 @@ observeEvent(input$rds_input, {
 # Captures every parameter chosen in the sidebar, the package versions and the
 # exact function calls, so any result can be reproduced outside the app.
 
-repro_info <- reactive({
-    req(rv$status == "done", rv$se_imp, rv$se_limma)
-
-    ct  <- rv$contrasts
-    rd  <- as.data.frame(rowData(rv$se_limma))
-    imp <- metadata(rv$se_imp)$imputation_map
-
-    pkg_ver <- function(p)
-        tryCatch(as.character(utils::packageVersion(p)), error = function(e) "n/a")
-
-    ## DEP counts per contrast (same rule as the DE summary table)
-    dep_lines <- vapply(rv$tests, function(t) {
-        padj_c <- paste0("p.adj_",  t)
-        lfc_c  <- paste0("log2FC_", t)
-        if (!(padj_c %in% colnames(rd) && lfc_c %in% colnames(rd)))
-            return(sprintf("    %-28s not available", t))
-        n_up   <- sum(rd[[padj_c]] <= input$alpha & rd[[lfc_c]] >=  input$lfc,
-                      na.rm = TRUE)
-        n_down <- sum(rd[[padj_c]] <= input$alpha & rd[[lfc_c]] <= -input$lfc,
-                      na.rm = TRUE)
-        sprintf("    %-28s tested %5d | up %4d | down %4d",
-                t, sum(!is.na(rd[[padj_c]])), n_up, n_down)
-    }, character(1))
-
-    fname <- function(x) if (!is.null(x)) x$name else "(results loaded from .rds)"
-
-    list(
-        timestamp   = format(Sys.time(), "%Y-%m-%d %H:%M:%S %Z"),
-        app_ver     = app_version,
-        pb_ver      = pkg_ver("ProteinBatcher"),
-        r_ver       = R.version.string,
-        limma_ver   = pkg_ver("limma"),
-        se_ver      = pkg_ver("SummarizedExperiment"),
-        shiny_ver   = pkg_ver("shiny"),
-        experiment  = input$experiment,
-        file_counts = fname(input$counts),
-        file_anno   = fname(input$annotation),
-        file_contr  = fname(input$contrasts_file),
-        anno_format = input$annotation_format,
-        sdrf_map    = if (identical(input$annotation_format, "sdrf")) list(
-                          condition = input$sdrf_map_condition,
-                          batch     = input$sdrf_map_batch,
-                          donor_id  = input$sdrf_map_donor_id) else NULL,
-        n_samples   = ncol(rv$se_imp),
-        n_raw       = nrow(rv$se_raw),
-        n_filt      = nrow(rv$se_filt),
-        n_removed   = if (!is.null(rv$removed)) nrow(rv$removed) else NA_integer_,
-        pct_missing = input$percent_missing,
-        threshold   = input$threshold,
-        ldv_source  = input$ldv_source,
-        n_ldv       = if (!is.null(imp)) sum(imp == "ldv")  else NA_integer_,
-        n_mean      = if (!is.null(imp)) sum(imp == "mean") else NA_integer_,
-        alpha       = input$alpha,
-        lfc         = input$lfc,
-        paired      = isTRUE(input$paired),
-        block_effect = isTRUE(input$block_effect),
-        block_var   = if (isTRUE(input$block_effect) && !is.null(input$block_var))
-                          input$block_var else "donor_id",
-        formula     = if (!is.null(ct) && !is.null(ct$formula))
-                          paste(deparse(ct$formula), collapse = " ") else NA_character_,
-        ref_cond    = if (!is.null(ct)) ct$reference_condition else NA_character_,
-        ref_levels  = if (!is.null(ct)) ct$reference_levels else list(),
-        tests       = rv$tests,
-        tests_int   = rv$tests_interaction,
-        dep_lines   = dep_lines
-    )
-})
+# ── Reproducibility downloads: analysis log (.txt) + runnable R script (.R) ───
+# Local patch (pr-2026-009179): both artifacts are generated ONLY from the
+# frozen run record (rv$res, including the settings snapshot). They no longer
+# read live sidebar inputs, so changing controls after a completed run cannot
+# change the downloaded log, the exported R script, or the reported counts.
 
 repro_log_text <- reactive({
-    info <- repro_info()
-
-    or_empty <- function(x) if (is.null(x) || !nzchar(x)) "" else x
-    ref_lvl_txt <- if (length(info$ref_levels))
-        paste(sprintf("%s = %s", names(info$ref_levels),
-                      vapply(info$ref_levels, as.character, character(1))),
-              collapse = "; ")
-    else "(none)"
-    tests_int_txt <- if (identical(info$tests_int, "NA")) "NA"
-        else paste(info$tests_int, collapse = "; ")
-    sdrf_lines <- if (!is.null(info$sdrf_map)) {
-        extra <- paste0(
-            if (nzchar(or_empty(info$sdrf_map$batch)))
-                sprintf("; batch = %s", info$sdrf_map$batch) else "",
-            if (nzchar(or_empty(info$sdrf_map$donor_id)))
-                sprintf("; donor_id = %s", info$sdrf_map$donor_id) else "")
-        sprintf("SDRF mapping:        condition = %s%s",
-                or_empty(info$sdrf_map$condition), extra)
-    } else character(0)
-    n_imp_total <- if (!is.na(info$n_ldv) && !is.na(info$n_mean))
-        info$n_ldv + info$n_mean else NA_integer_
-
-    c(
-        "================================================================================",
-        "ProteinBatcher App - Analysis log (reproducibility record)",
-        "================================================================================",
-        sprintf("Generated:           %s", info$timestamp),
-        sprintf("App version:         %s", info$app_ver),
-        sprintf("ProteinBatcher:      %s", info$pb_ver),
-        sprintf("R:                   %s", info$r_ver),
-        sprintf("Key packages:        limma %s | SummarizedExperiment %s | shiny %s",
-                info$limma_ver, info$se_ver, info$shiny_ver),
-        "",
-        "INPUT DATA",
-        "--------------------------------------------------------------------------------",
-        sprintf("Experiment name:     %s", info$experiment),
-        sprintf("Protein matrix:      %s", info$file_counts),
-        sprintf("Annotation file:     %s", info$file_anno),
-        sprintf("Annotation format:   %s", info$anno_format),
-        sdrf_lines,
-        sprintf("Contrasts file:      %s", info$file_contr),
-        sprintf("Samples:             %d", info$n_samples),
-        sprintf("Proteins imported:   %d", info$n_raw),
-        "",
-        "PARAMETERS",
-        "--------------------------------------------------------------------------------",
-        sprintf("Filtering:           min. detection rate per condition = %s%%",
-                info$pct_missing),
-        sprintf("                     -> %d proteins kept (%s removed)",
-                info$n_filt,
-                if (is.na(info$n_removed)) "?" else as.character(info$n_removed)),
-        sprintf("Imputation:          mean-imputation threshold per condition = %s%%",
-                info$threshold),
-        sprintf("                     LDV source = %s", info$ldv_source),
-        "                     random seed = 123 (fixed)",
-        sprintf("                     -> %s values imputed (%s LDV, %s mean)",
-                if (is.na(n_imp_total)) "?" else as.character(n_imp_total),
-                if (is.na(info$n_ldv))  "?" else as.character(info$n_ldv),
-                if (is.na(info$n_mean)) "?" else as.character(info$n_mean)),
-        "",
-        "DESIGN AND CONTRASTS",
-        "--------------------------------------------------------------------------------",
-        sprintf("Design formula:      %s", info$formula),
-        sprintf("Reference condition: %s", info$ref_cond),
-        sprintf("Reference levels:    %s", ref_lvl_txt),
-        sprintf("Tests:               %s", paste(info$tests, collapse = "; ")),
-        sprintf("Interaction tests:   %s", tests_int_txt),
-        sprintf("Paired design:       %s", info$paired),
-        sprintf("Block effect:        %s%s",
-                info$block_effect,
-                if (isTRUE(info$block_effect))
-                    sprintf(" (limma::duplicateCorrelation, block variable = %s)",
-                            info$block_var)
-                else ""),
-        "",
-        "SIGNIFICANCE THRESHOLDS",
-        "--------------------------------------------------------------------------------",
-        sprintf("Adjusted p-value (BH) <= %s", info$alpha),
-        sprintf("Absolute log2FC       >= %s", info$lfc),
-        "",
-        "RESULTS SUMMARY (per contrast)",
-        "--------------------------------------------------------------------------------",
-        info$dep_lines,
-        "",
-        "REPRODUCIBILITY",
-        "--------------------------------------------------------------------------------",
-        "- Re-run the app with the parameters above to obtain identical results",
-        "  (LDV imputation uses a fixed random seed).",
-        "- The example dataset ships with the ProteinBatcher package",
-        "  (system.file('extdata', package = 'ProteinBatcher')) and is documented",
-        "  in the Bioconductor vignette.",
-        "- Use 'Download reproducible R script (.R)' in the sidebar to re-run this",
-        "  exact pipeline from the command line.",
-        "",
-        "SESSION INFO",
-        "--------------------------------------------------------------------------------",
-        capture.output(utils::sessionInfo())
-    )
+    req(rv$status == "done", rv$res)
+    pb_app_log_text(rv$res)
 })
 
 repro_script_text <- reactive({
-    info <- repro_info()
-
-    q <- function(x) sprintf('"%s"', x)
-    vec <- function(x) if (length(x) > 1)
-        sprintf("c(%s)", paste(q(x), collapse = ", ")) else q(x)
-    tests_txt     <- vec(info$tests)
-    tests_int_txt <- if (identical(info$tests_int, "NA")) '"NA"' else vec(info$tests_int)
-    ref_lvl_txt <- if (length(info$ref_levels))
-        sprintf("list(%s)",
-                paste(sprintf("%s = %s", names(info$ref_levels),
-                              q(vapply(info$ref_levels, as.character, character(1)))),
-                      collapse = ", "))
-    else "list()"
-
-    make_se_lines <- if (identical(info$anno_format, "sdrf")) {
-        map_lines <- sprintf('        condition = "%s"', info$sdrf_map$condition)
-        if (!is.null(info$sdrf_map$batch) && nzchar(info$sdrf_map$batch))
-            map_lines <- c(map_lines,
-                sprintf('        batch     = "%s"', info$sdrf_map$batch))
-        if (!is.null(info$sdrf_map$donor_id) && nzchar(info$sdrf_map$donor_id))
-            map_lines <- c(map_lines,
-                sprintf('        donor_id  = "%s"', info$sdrf_map$donor_id))
-        c('    annotation_format = "sdrf",',
-          "    sdrf_map = list(",
-          paste(map_lines, collapse = ",\n"),
-          "    ))")
-    } else
-        '    annotation_format = "standard")'
-
-    c(
-        "#!/usr/bin/env Rscript",
-        "## =============================================================================",
-        "## ProteinBatcher - reproducible analysis script",
-        sprintf("## Generated by the ProteinBatcher App v%s on %s",
-                info$app_ver, info$timestamp),
-        sprintf("## ProteinBatcher %s | %s", info$pb_ver, info$r_ver),
-        "##",
-        "## How to run:",
-        "##   1. Place the input files next to this script (or edit the paths below).",
-        sprintf("##   2. Rscript reproduce_%s_%s.R", info$experiment, Sys.Date()),
-        "##",
-        "## The example dataset used in the manuscript ships with the package:",
-        "##   system.file('extdata', package = 'ProteinBatcher')",
-        "## =============================================================================",
-        "",
-        "suppressPackageStartupMessages({",
-        "    library(ProteinBatcher)",
-        "    library(SummarizedExperiment)",
-        "})",
-        "",
-        "## -- Input files ---------------------------------------------------------------",
-        sprintf("quant_file <- %s", q(info$file_counts)),
-        sprintf("anno_file  <- %s", q(info$file_anno)),
-        sprintf("## (design and contrasts below were parsed from: %s)", info$file_contr),
-        "",
-        "## -- Parameters (exactly as chosen in the app) ---------------------------------",
-        sprintf("percent_missing <- %s    # min. detection rate per condition (%%)",
-                info$pct_missing),
-        sprintf("threshold       <- %.2f  # mean-imputation threshold per condition (fraction)",
-                info$threshold / 100),
-        sprintf("ldv_source      <- %s", q(info$ldv_source)),
-        sprintf("alpha           <- %s    # BH adjusted p-value threshold", info$alpha),
-        sprintf("lfc             <- %s    # absolute log2 fold-change threshold", info$lfc),
-        sprintf("paired          <- %s", toupper(as.character(info$paired))),
-        sprintf("block_effect    <- %s", toupper(as.character(info$block_effect))),
-        sprintf("block_var       <- %s", q(info$block_var)),
-        "seed            <- 123   # fixed seed used by the app (LDV draws from rnorm)",
-        "",
-        "## -- Design and contrasts ------------------------------------------------------",
-        sprintf("design_formula      <- %s", info$formula),
-        sprintf("reference_condition <- %s", q(info$ref_cond)),
-        sprintf("reference_levels    <- %s", ref_lvl_txt),
-        sprintf("tests               <- %s", tests_txt),
-        sprintf("tests_interaction   <- %s", tests_int_txt),
-        "",
-        "## -- Pipeline (identical to the app) --------------------------------------------",
-        "## Note: make_se_from_files() and .pp_organize_effects() are internal package",
-        "## helpers; the app calls them exactly this way.",
-        "se_raw <- ProteinBatcher:::make_se_from_files(",
-        "    quant_table_path = quant_file,",
-        "    exp_anno_path    = anno_file,",
-        '    type = "DIA", level = "protein",',
-        make_se_lines,
-        "",
-        "## Apply user-specified reference levels (same as the app)",
-        "if (length(reference_levels)) {",
-        "    cd_raw <- SummarizedExperiment::colData(se_raw)",
-        "    for (var in names(reference_levels)) {",
-        '        if (identical(var, "condition")) next',
-        "        if (!var %in% colnames(cd_raw)) next",
-        "        ref_val  <- reference_levels[[var]]",
-        "        cur_vals <- as.character(cd_raw[[var]])",
-        "        if (!ref_val %in% cur_vals)",
-        "            stop(sprintf(\"reference_%s = '%s' not found in colData column '%s'.\",",
-        "                         var, ref_val, var))",
-        "        cd_raw[[var]] <- factor(cur_vals,",
-        "                                levels = c(ref_val, setdiff(unique(cur_vals), ref_val)))",
-        "    }",
-        "    SummarizedExperiment::colData(se_raw) <- cd_raw",
-        "}",
-        "",
-        "filt <- filter_se_missing(se_raw, percentage = percent_missing)",
-        "",
-        "set.seed(seed)",
-        "se_imp <- impute_se(filt$se_filt, threshold = threshold, ldv_source = ldv_source)",
-        "",
-        "se_limma <- test_limma_customized(",
-        "    se               = se_imp,",
-        "    test             = tests,",
-        "    test_interaction = tests_interaction,",
-        "    design_formula   = design_formula,",
-        "    ref_condition    = reference_condition,",
-        "    paired           = paired,",
-        "    block_effect     = block_effect,",
-        "    block_var        = block_var)",
-        "",
-        "effects <- ProteinBatcher:::.pp_organize_effects(",
-        "    se_limma          = se_limma,",
-        "    tests             = tests,",
-        "    tests_interaction = tests_interaction,",
-        "    alpha             = alpha)",
-        "",
-        "saveRDS(list(se_raw = se_raw, se_filt = filt$se_filt, removed = filt$removed,",
-        "             se_imp = se_imp, se_limma = se_limma, effects = effects,",
-        "             tests = tests, tests_interaction = tests_interaction),",
-        sprintf("        %s)", q(paste0(info$experiment, "_results_", Sys.Date(), ".rds"))),
-        "",
-        "## -- Significant proteins per contrast (same rule as the app) -------------------",
-        "rd <- as.data.frame(rowData(se_limma))",
-        "for (t in tests) {",
-        '    padj_c <- paste0("p.adj_", t)',
-        '    lfc_c  <- paste0("log2FC_", t)',
-        "    n_up   <- sum(rd[[padj_c]] <= alpha & rd[[lfc_c]] >=  lfc, na.rm = TRUE)",
-        "    n_down <- sum(rd[[padj_c]] <= alpha & rd[[lfc_c]] <= -lfc, na.rm = TRUE)",
-        '    cat(sprintf("%-28s tested %5d | up %4d | down %4d\\n",',
-        "                t, sum(!is.na(rd[[padj_c]])), n_up, n_down))",
-        "}",
-        "",
-        "sessionInfo()"
-    )
+    req(rv$status == "done", rv$res)
+    pb_app_script_text(rv$res)
 })
 
 output$dl_repro_ui <- renderUI({
@@ -2128,22 +1859,96 @@ output$dl_repro_ui <- renderUI({
         downloadButton("dl_script",
             label = tagList(icon("file-code"), " Reproducible R script (.R)"),
             class = "btn btn-sm btn-outline-light w-100",
-            style = "font-size:.82em;")
+            style = "font-size:.82em;"),
+        downloadButton("dl_settings",
+            label = tagList(icon("sliders-h"), " Run settings, frozen (JSON)"),
+            class = "btn btn-sm btn-outline-light w-100",
+            style = "font-size:.82em;margin-top:6px;")
     )
 })
 
 output$dl_log <- downloadHandler(
     filename    = function()
-        paste0(input$experiment, "_analysis_log_", Sys.Date(), ".txt"),
+        paste0(rv$settings$experiment, "_analysis_log_", Sys.Date(), ".txt"),
     content     = function(f) writeLines(repro_log_text(), f),
     contentType = "text/plain"
 )
 
 output$dl_script <- downloadHandler(
     filename    = function()
-        paste0("reproduce_", input$experiment, "_", Sys.Date(), ".R"),
+        paste0("reproduce_", rv$settings$experiment, "_", Sys.Date(), ".R"),
     content     = function(f) writeLines(repro_script_text(), f),
     contentType = "text/plain"
+)
+
+# ── Revised-estimand outputs (local patch, pr-2026-009179) ─────────────────────
+output$revised_summary_table <- DT::renderDT({
+    req(rv$status == "done", rv$revised_summary)
+    DT::datatable(rv$revised_summary,
+        rownames = FALSE,
+        class    = "table table-sm table-hover",
+        options  = list(dom = "t", ordering = FALSE, pageLength = 20)
+    ) %>%
+        DT::formatStyle("Significant",
+            color = "white",
+            backgroundColor = DT::styleInterval(0, c("transparent", "#198754")),
+            fontWeight = "bold")
+}, server = FALSE)
+
+output$dl_revised_summary <- downloadHandler(
+    filename = function() paste0(rv$settings$experiment,
+                                 "_revised_summary_", Sys.Date(), ".csv"),
+    content  = function(file) write.csv(rv$revised_summary, file, row.names = FALSE),
+    contentType = "text/csv"
+)
+
+output$dl_revised_results <- downloadHandler(
+    filename = function() paste0(rv$settings$experiment,
+                                 "_revised_results_all_", Sys.Date(), ".csv"),
+    content  = function(file) {
+        rows <- do.call(rbind, lapply(names(rv$revised$results), function(ct) {
+            do.call(rbind, lapply(names(rv$revised$results[[ct]]), function(m) {
+                d <- rv$revised$results[[ct]][[m]]
+                if (!nrow(d)) return(NULL)
+                data.frame(Contrast = ct, Model = m, d, stringsAsFactors = FALSE)
+            }))
+        }))
+        write.csv(rows, file, row.names = FALSE)
+    },
+    contentType = "text/csv"
+)
+
+output$dl_revised_estimability <- downloadHandler(
+    filename = function() paste0(rv$settings$experiment,
+                                 "_revised_estimability_", Sys.Date(), ".csv"),
+    content  = function(file) {
+        rows <- do.call(rbind, lapply(names(rv$revised$estimability$table),
+                                      function(ct) {
+            d <- rv$revised$estimability$table[[ct]]
+            if (!nrow(d)) return(NULL)
+            ## normalise contrast-specific count columns (n_<treat>_<day> -> n_treat_<day>)
+            stem <- sub("_vs_.*$", "", ct)
+            colnames(d) <- gsub(paste0("^n_", stem, "_"), "n_treat_", colnames(d))
+            data.frame(Contrast = ct, d, stringsAsFactors = FALSE)
+        }))
+        write.csv(rows, file, row.names = FALSE)
+    },
+    contentType = "text/csv"
+)
+
+output$dl_revised_detection <- downloadHandler(
+    filename = function() paste0(rv$settings$experiment,
+                                 "_revised_detection_", Sys.Date(), ".csv"),
+    content  = function(file) write.csv(rv$revised_detection, file, row.names = FALSE),
+    contentType = "text/csv"
+)
+
+# ── Replay bundle: frozen run settings (JSON) ──────────────────────────────────
+output$dl_settings <- downloadHandler(
+    filename    = function()
+        paste0("run_settings_", rv$settings$experiment, "_", Sys.Date(), ".json"),
+    content     = function(f) writeLines(pb_app_settings_json(rv$res), f),
+    contentType = "application/json"
 )
 
 # ════════════════════════════════════════════════════════════════════════════════
@@ -2256,7 +2061,9 @@ de_volcano_data <- reactive({
     df$p_adj[is.na(df$p_adj)] <- NA_real_
     df$neg_log10_p <- -log10(pmax(df$p_adj, 1e-300))
 
-    alpha <- input$alpha; lfc_v <- input$lfc
+    ## Local patch: threshold FROZEN at run completion (rv$settings)
+    alpha <- if (!is.null(rv$settings)) rv$settings$alpha else input$alpha
+    lfc_v <- if (!is.null(rv$settings)) rv$settings$lfc   else input$lfc
     df$sig_class <- ifelse(
         !is.na(df$p_adj) & df$p_adj <= alpha & abs(df$log2FC) >= lfc_v,
         ifelse(df$imputed, "Significant (imputed)", "Significant"),
@@ -2692,8 +2499,17 @@ de_full_table <- reactive({
         check.names=FALSE, stringsAsFactors=FALSE
     )
     if (is_main) {
-        tbl[[paste0("Mean_", c1)]] <- mean_c1
-        tbl[[paste0("Mean_", c2)]] <- mean_c2
+        # Local patch: mean columns now distinguish the estimand explicitly —
+        # Mean_completed_* uses measured + imputed values (the legacy completed
+        # matrix), Mean_measured_* uses measured values only.
+        mat_meas <- assay(rv$se_filt)
+        m_idx_m  <- match(df$protein_id, rownames(mat_meas))
+        tbl[[paste0("Mean_completed_", c1)]] <- mean_c1
+        tbl[[paste0("Mean_completed_", c2)]] <- mean_c2
+        tbl[[paste0("Mean_measured_", c1)]] <- round(rowMeans(
+            mat_meas[, cd_imp$condition == c1, drop = FALSE], na.rm = TRUE)[m_idx_m], 3)
+        tbl[[paste0("Mean_measured_", c2)]] <- round(rowMeans(
+            mat_meas[, cd_imp$condition == c2, drop = FALSE], na.rm = TRUE)[m_idx_m], 3)
     }
     tbl$Imputed <- df$imputed
     tbl$Imputation.type <- if (is_main) imp_ty else NA_character_
@@ -3082,15 +2898,19 @@ A large separation or a prominent second mode indicates extensive LDV imputation
 ```{r}
 tags$p(style="font-size:.83em;color:#6c757d;margin-bottom:8px;",
        icon("circle-info"),
-       " Search a gene in the sidebar. Open circles = imputed values.",
-       " Thick bar = condition mean.")
+       " Search a gene in the sidebar. Point types: filled circle = measured;",
+       " filled triangle = mean-filled; filled diamond = LDV (see legend).",
+       " Solid dash = mean of completed values; dashed dash = mean of",
+       " measured values only.")
 plotlyOutput("imp_protein_plot", height="330px")
 ```
 
 <p style="font-size:.82em;color:#6c757d;margin-top:6px;padding:0 2px;">
 Per-protein sample abundances (Log2 MaxLFQ) split by condition.
-Solid points are observed values; open circles are mean- or LDV-imputed values.
-This card lives here (rather than in Data Inspection) because the imputed-value overlay is the part you need to scrutinise — eyeballing how many open circles drive a particular condition's mean is the fastest sanity-check for whether a hit survives imputation.
+Point types: filled circles are measured values; filled triangles are
+within-condition mean fills; filled diamonds are LDV draws (legend and hover
+name the type of every point).
+This card lives here (rather than in Data Inspection) because the imputed-value overlay is the part you need to scrutinise — eyeballing how many imputed points drive a particular condition's mean is the fastest sanity-check for whether a hit survives imputation.
 </p>
 :::
 
@@ -3228,7 +3048,7 @@ plotlyOutput("de_volcano_plot", height="430px")
 ```
 
 <p style="font-size:.82em;color:#6c757d;margin-top:6px;padding:0 2px;">
-Dashed lines mark the adj.p (&alpha;) and |log2FC| thresholds set in Parameters.
+Dashed lines mark the adj.p (&alpha;) and |log2FC| thresholds <b>frozen when this run completed</b>.
 Use the <em>Effect type</em> selector to switch between all proteins, stable (common) effect, and interaction-driven proteins.
 </p>
 :::
@@ -3243,18 +3063,59 @@ uiOutput("de_dereg_panel_ui")
 
 ## Row
 
-::: {.card title="DE Summary — All Contrasts"}
+::: {.card title="DE Summary — Legacy estimand (imputed; sensitivity/display)"}
 
 ```{r}
 tags$p(style="font-size:.82em;color:#6c757d;margin-bottom:6px;",
        icon("circle-info"),
-       " Up/down counts apply the \u03b1 and log\u2082FC thresholds set in Parameters.")
+       " Up/down counts apply the \u03b1 and log\u2082FC thresholds ",
+       tags$b("frozen when this run completed"),
+       " (legacy semantics: BH adj.p \u2264 \u03b1 and |log\u2082FC| \u2265 threshold).",
+       " Changing the sliders now does not change these counts or any export.")
 DT::DTOutput("de_summary_table")
 ```
 
 <p style="font-size:.82em;color:#6c757d;margin-top:8px;padding:0 2px;">
 <b>&ge;1 imputed</b>: proteins with at least one imputed value in either group.
 LDV/LDV pairs are excluded from BH correction and will have <em>NA</em> adjusted p-values.
+</p>
+:::
+
+::: {.card title="Revised estimand — measured-intensity limma with day (primary)"}
+
+```{r}
+tags$p(style="font-size:.82em;color:#6c757d;margin-bottom:6px;",
+       icon("circle-info"),
+       " Pairwise measured-intensity limma with day (",
+       tags$code("test_limma_measured()"),
+       "): every fit uses ",
+       tags$b("all measured rows"),
+       " and no imputation; only the two conditions of each contrast enter the",
+       " design, residual variance, estimability, eBayes and BH. Fixed rule:",
+       " strict BH adj.p < 0.05 AND literal |log\u2082FC| \u2265 log\u2082(1.5).",
+       " Distinct from the legacy estimand above \u2014 do not mix counts.")
+DT::DTOutput("revised_summary_table")
+tags$div(style="margin:6px 0 2px;",
+    downloadButton("dl_revised_summary",
+                   "Revised estimand: summary counts (CSV)",
+                   class="btn-sm btn-outline-primary"),
+    downloadButton("dl_revised_results",
+                   "Revised estimand: full results, all contrasts and models (CSV)",
+                   class="btn-sm btn-outline-primary"),
+    downloadButton("dl_revised_estimability",
+                   "Revised estimand: estimability / testability report (CSV)",
+                   class="btn-sm btn-outline-primary"),
+    downloadButton("dl_revised_detection",
+                   "Revised estimand: detection counts (CSV)",
+                   class="btn-sm btn-outline-primary"))
+```
+
+<p style="font-size:.82em;color:#6c757d;margin-top:8px;padding:0 2px;">
+<b>Eligible</b>: features passing the measured-count requirements for that model
+(\u2265 2 per arm; \u2265 2 per condition-day cell for day-specific and interaction models),
+with the explicit reason otherwise. <b>Tested</b>: eligible features that entered
+the fit (probe-level non-estimability is flagged after the fit as a safety net).
+Detection is a measurement statement only; absence is never inferred biologically.
 </p>
 :::
 
@@ -3300,7 +3161,11 @@ tags$div(
         tags$li(tags$a(href="#within-patient",       "Within-patient correlations")),
         tags$li(tags$a(href="#imputation",           "Imputation strategy")),
         tags$li(tags$a(href="#limma",                "Differential testing")),
-        tags$li(tags$a(href="#reproducibility",   "Reproducibility"))
+        tags$li(tags$a(href="#estimands",            "Two estimands")),
+        tags$li(tags$a(href="#threshold",            "Significance threshold (frozen)")),
+        tags$li(tags$a(href="#point-types",          "Point types & bar semantics")),
+        tags$li(tags$a(href="#display-convention",   "Display convention")),
+        tags$li(tags$a(href="#reproducibility",   "Reproducibility & replay"))
     )
 )
 ```
@@ -3387,13 +3252,88 @@ The three output types reflect different contrasts:
 
 ---
 
-#### Reproducibility {#reproducibility}
+#### Two estimands — revised (primary) vs legacy (sensitivity/display) {#estimands}
+
+This app computes and reports **two strictly distinct estimands**. They answer
+different questions and their counts must never be mixed.
+
+**Revised — pairwise measured-intensity limma with day (primary).**
+For every contrast, **only the treatment and control samples** enter the design,
+the residual variance, the estimability decision, the eBayes moderation and the
+BH adjustment; unrelated arms contribute nothing. The fit uses **all measured
+rows** — no value is imputed anywhere. The treatment-minus-control coefficient
+is computed exactly (QR on each feature's observed-sample pattern), and feature
+level rank and residual degrees of freedom are checked **before** eBayes and BH.
+Four models per contrast: `condition_only` (`~ 0 + condition`), `additive_day`
+(`~ 0 + condition + day`), `day_specific_<day>` (the two relevant day cells,
+\u2265 2 measured per cell) and `interaction_<day2>_vs_<day1>` (delta = last-day
+minus first-day treatment effect, from the four involved cells, \u2265 2 per cell).
+Features that do not meet the measured-count requirements keep their row with
+`NA` statistics, `eligible = FALSE` and an explicit reason, and are excluded from
+the BH family. Implemented by `test_limma_measured()`, `detection_counts()` and
+`estimability_measured()` in the **local ProteinBatcher 1.1.2 candidate** (built
+on Bioconductor devel 1.1.0; a local candidate, **not** a published version).
+
+**Legacy — fill-based limma (sensitivity/display; unchanged semantics).**
+The original workflow: 50% prefilter (`filter_se_missing`), within-condition
+mean imputation and LDV draws (`impute_se`, fixed seed 123), then
+`test_limma_customized()` on the completed matrix. Kept exactly as before so
+prior results remain comparable; treat it as a sensitivity/display estimand.
+
+**Why both.** The legacy fills supply numbers where the measured contrast has no
+support; the revised estimand refuses to. Where they agree, evidence is strong;
+where they differ, the difference is driven by the filling, not by the biology.
+
+#### Significance threshold — strict and literal, frozen at run completion {#threshold}
+
+- **Revised estimand (fixed, not user-set):** significant = strict
+  `BH p.adj < 0.05` **AND** the literal predicate `abs(log2FC) >= log2(1.5)`
+  (= 0.5849625007211562). No tolerance is subtracted at the boundary; the
+  floating-point precision of the QR solver (~1e-15 for an estimate computed
+  exactly at the cutoff) is disclosed rather than absorbed by a tolerance.
+- **Legacy estimand (unchanged semantics):** `p.adj <= alpha` and
+  `|log2FC| >= lfc` with the sidebar \u03b1 and |log\u2082FC| values **frozen when
+  the run completed**.
+- **Freeze semantics.** All sidebar settings \u2014 including both thresholds \u2014
+  are captured in a settings snapshot the moment a run completes. Saved results,
+  the DE summary counts, the downloadable analysis log, the exported R script
+  and the run-settings JSON are functions of that snapshot only. **Changing the
+  controls afterwards cannot change any saved result, export, count or log.**
+  The revised estimand's rule is fixed and never depended on the sidebar.
+
+#### Point types and bar semantics {#point-types}
+
+Every abundance point is one of **three distinguishable types**:
+
+| Point type | Symbol | Meaning |
+|---|---|---|
+| **Measured** | filled circle | observed value in the raw matrix |
+| **Mean-filled** | filled triangle | within-condition mean fill (legacy completed matrix) |
+| **LDV** | filled diamond | left-censored distribution value draw (legacy completed matrix) |
+
+**Bars.** In the Protein Abundance Explorer, each condition shows two mean
+markers: a **solid dash = mean of completed values (measured + imputed)** and a
+**dashed dash = mean of measured values only**. The full-results CSV export
+carries both explicitly (`Mean_completed_<condition>` and
+`Mean_measured_<condition>`). Other bar plots label which quantity they show.
+Detection counts (identifications per sample) are always **measured** values.
+
+#### Display convention — NoTreated vs "unstimulated" {#display-convention}
+
+Code, file exports, and the literal condition level always use **`NoTreated`**.
+On-screen prose and plot labels display **"unstimulated"** for readability
+(helper `pb_app_disp_cond()`). Exports are never relabelled, so files remain
+machine-comparable: `NoTreated` in code and data, "unstimulated" in prose/display.
+
+#### Reproducibility & replay {#reproducibility}
 
 Every analysis run in the ProteinBatcher App is fully reproducible:
 
 - **Fixed random seed** — LDV imputation draws are generated with a fixed seed (`set.seed(123)`), so repeated runs on the same data and parameters give identical results.
 - **Bundled example dataset** — the HaCaT dataset analysed in the accompanying manuscript ships with the ProteinBatcher package (`system.file("extdata", package = "ProteinBatcher")`) and is one click away in the sidebar (*Example* links), so the published results can be regenerated without writing any code. The same data and workflow are documented in the Bioconductor vignette.
-- **Analysis log (.txt)** — downloadable from *Load / Save results* after a run. Records the app and package versions, R version, timestamp, input file names, every parameter chosen (detection-rate filter, imputation threshold and LDV source, design formula, reference levels, contrasts, blocking, significance thresholds) and the resulting per-contrast statistics, plus the full `sessionInfo()`.
+- **Analysis log (.txt)** — downloadable from *Load / Save results* after a run. Records the app and package versions, R version, the settings-freeze timestamp, input file names, every parameter chosen (detection-rate filter, imputation threshold and LDV source, design formula, reference levels, contrasts, blocking, significance thresholds — legacy and revised), the resulting per-contrast statistics for **both estimands**, and the full `sessionInfo()`. Generated only from the frozen settings snapshot.
+- **Run settings (JSON)** — the frozen settings snapshot itself, for replay.
+- **Replay guarantee** — re-running with the exported frozen settings (same inputs, same seed) reproduces identical counts, identifiers and results; changing sidebar controls after a completed run changes none of them.
 - **Reproducible R script (.R)** — a self-contained script generated with the parameters of the current run that re-executes the exact same pipeline from the command line (`Rscript`), exposing all parameters that otherwise remain under the hood.
 
 

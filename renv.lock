@@ -482,7 +482,7 @@
     },
     "ProteinBatcher": {
       "Package": "ProteinBatcher",
-      "Version": "0.99.7",
+      "Version": "1.1.2",
       "Source": "GitHub",
       "Title": "An end-to-end proteomics workflow with condition-aware imputation, flexible statistical modelling and interactive visualization",
       "Authors@R": "c(person(given = \"Aitor\", family =\"Moruno-Cuenca\", email = \"morunoaitor@gmail.com\", role = c(\"aut\", \"cre\"), comment = c(ORCID = \"0009-0009-8133-2552\")), person(given = \"Dr. Sergi\", family = \"Sayols-Puig\", email = \"sergi.sayolspuig@almirall.com\", role = c(\"ctb\"), comment = c(ORCID = \"0000-0002-3877-4170\")), person(given = \"Dr. Bruna\", family = \"Oriol-Tordera\", email = \"bruna.orioltordera@almirall.com\", role = c(\"ctb\"), comment = c(ORCID = \"0000-0002-2714-9097\")), person(given = \"Dr. Hiba\", family = \"Salim\", email = \"hiba.salim@crg.eu\", role = c(\"dtc\"), comment = c(ORCID = \"0000-0002-2168-0258\")), person(given = \"Dr. Francesc\", family = \"Fernández-Albert\", email = \"francesc.fernandez@almirall.com\", role = c(\"ths\"), comment = c(ORCID = \"0000-0001-5561-0701\")), person(given = \"Prof. Dr. Alexandre\", family = \"Perera-Lluna\", email = \"alexandre.perera@upc.edu\", role = c(\"ths\"), comment = c(ORCID = \"0000-0001-6427-851X\")), person(given = \"Dr. Guadalupe\", family = \"Espadas-García\", email = \"guadalupe.espadas@crg.eu\", role = c(\"ctb\", \"dtc\"), comment = c(ORCID = \"0000-0002-6415-8013\")), person(given = \"Dr. Elisa\", family = \"Monzón-Casanova\", email = \"elisa.monzoncasanova@almirall.com\", role = c(\"ctb\", \"fnd\"), comment = c(ORCID = \"0000-0001-6617-6138\")), person(given = \"Prof. Dr. Eduard\", family = \"Sabidó-Aguade\", email = \"eduard.sabido@upf.edu\", role = c(\"res\", \"ctb\", \"dtc\", \"fnd\"), comment = c(ORCID = \"0000-0001-6506-7714\")))",
@@ -520,8 +520,8 @@
       "RemoteHost": "api.github.com",
       "RemoteUsername": "DataScienceRD-Almirall",
       "RemoteRepo": "ProteinBatcher",
-      "RemoteRef": "main",
-      "RemoteSha": "1c6df35e6b9a0f0f333f23521ff00b7bd5ff508f"
+      "RemoteRef": "6bde6c3830f66776490c32773a0a8a3d79ad5d25",
+      "RemoteSha": "6bde6c3830f66776490c32773a0a8a3d79ad5d25"
     },
     "R6": {
       "Package": "R6",
